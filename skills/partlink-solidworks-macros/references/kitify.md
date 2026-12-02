@@ -60,7 +60,7 @@ Import the single combined root into Composer using the [canonical SOLIDWORKS im
 - Kitify never adds a bounding box. Run `KitifyAndBoundingBox`, or add the box only after kitify returns and only while `Default` is active. `InsertEnvelope` resolves the new envelope in existing configurations, and deleting it from a kit configuration also deletes it from `Default`. Suppress the envelope and `Skycode_BoundingBox` in every non-Default configuration. `SetSuppression2(0)` success status is `2`. On the 2026-11-19 Composer import, Composer did not see the box in the kit configurations. The box stayed resolved in `Default`.
 - Boolean snapshots use `CBool(value <> False)`.
 - CSV reports are comma-delimited, CRLF, UTF-8 with BOM.
-- Partlink's BOM merge of kit CSVs is a separate step documented in [solidworks-pdm-bom-export](../../solidworks-pdm-bom-export/SKILL.md). It is not part of this macro.
+- Partlink's BOM export and merge is a separate macro: [export kitified drifter csv](./export-kitified-drifter-csv.md). It is not part of Kitify.
 
 ## Canonical live result (2026-11-19)
 

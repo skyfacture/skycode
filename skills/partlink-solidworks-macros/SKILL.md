@@ -9,7 +9,7 @@ The macros in [vba scripts/](<../../vba scripts>) support Partlink maintenance. 
 
 ## Hosts
 
-- **SOLIDWORKS VBA** (attaches to the running SOLIDWORKS session): [kitify](./references/kitify.md), [kitify and bounding box](./references/kitifyandboundingbox.md), [sldworks bounding box](./references/sldworks-bounding-box.md).
+- **SOLIDWORKS VBA** (attaches to the running SOLIDWORKS session): [kitify](./references/kitify.md), [kitify and bounding box](./references/kitifyandboundingbox.md), [export kitified drifter csv](./references/export-kitified-drifter-csv.md), [sldworks bounding box](./references/sldworks-bounding-box.md).
 - **Composer VBA** (uses `DSComposer`, run from an Access host that references `C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS Composer\bin\composer.exe`): every other macro. Do not late-bind the Composer COM object from PowerShell; test Composer VBA through the Access host.
 
 ## Macro index
@@ -18,6 +18,7 @@ The macros in [vba scripts/](<../../vba scripts>) support Partlink maintenance. 
 |---|---|---|---|
 | kitify | SOLIDWORKS | `SkycodeKitify`, `KitifyDrifter` | [kitify](./references/kitify.md) |
 | kitify and bounding box | SOLIDWORKS | `KitifyAndBoundingBox` | [kitifyandboundingbox](./references/kitifyandboundingbox.md) |
+| export kitified drifter csv | SOLIDWORKS | `ExportKitifiedDrifterCsv` | [export-kitified-drifter-csv](./references/export-kitified-drifter-csv.md) |
 | sldworks bounding box | SOLIDWORKS | `SldworksBoundingBox` | [sldworks-bounding-box](./references/sldworks-bounding-box.md) |
 | bounding box dims | Composer | `BoundingBoxDimensions` | [bounding-box-dims](./references/bounding-box-dims.md) |
 | views [assemblies + all nonnumeric parts + bounding box dims] | Composer | `CreateViewsAllWithBoundingBoxDims` | [views-assemblies-all-nonnumeric-parts-bbox-dims](./references/views-assemblies-all-nonnumeric-parts-bbox-dims.md) |
@@ -63,7 +64,7 @@ Choose the views macro by what the view set needs:
 
 This order follows the data dependencies between macros. Confirm it against the current run before relying on it.
 
-1. Run **kitify and bounding box** (`KitifyAndBoundingBox`) so kitify finishes before the box is added to `Default`. The box is then suppressed in every kit configuration. The 2026-11-19 Composer import did not see that box in the kit configurations; it remains resolved in `Default`. Use the merged BOM workflow in [solidworks-pdm-bom-export](../solidworks-pdm-bom-export/SKILL.md) for the BOM.
+1. Run **kitify and bounding box** (`KitifyAndBoundingBox`) so kitify finishes before the box is added to `Default`. The box is then suppressed in every kit configuration. The 2026-11-19 Composer import did not see that box in the kit configurations; it remains resolved in `Default`. Run **export kitified drifter csv** separately to export the drifter and kit BOMs.
 2. Import the combined root into Composer, with custom properties and the naming settings described in [kitify](./references/kitify.md).
 3. Run **meta partnos** and **meta descriptions** to reconcile `Meta.*` values with their `_cfg` values.
 4. Run **align pivot** or **set local pivot** if pivots need correcting, and **auto explode** if an exploded view is needed.

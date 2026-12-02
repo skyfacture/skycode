@@ -5,6 +5,8 @@ description: 'Export SOLIDWORKS PDM computed BOMs for every assembly in a vault 
 
 # Export PDM computed BOMs to CSV
 
+For the standalone VBA macro that exports and merges the active drifter and its kits, see [export kitified drifter csv](../partlink-solidworks-macros/references/export-kitified-drifter-csv.md). The procedure below documents the earlier PowerShell workflow.
+
 Drive `ConisioLib.EdmVault` from PowerShell and reach the computed-BOM API through typed interop casts generated from `EdmInterface.dll`. This is the same vault pattern the kitify sync uses (see `docs/kitify sync.md`, the PDM access section, and `vba scripts/Skycode - kitify.bas`, the `GetFirstFilePosition`/`GetNextFile` loop around lines 796-840).
 
 Source of truth: the typelib at `C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS PDM\EdmInterface.dll`. The SOLIDWORKS API help page at `https://help.solidworks.com/2025/english/Api/sldworksapiprogguide/Welcome.htm` is client-rendered and returns 403 to `web_fetch`, so use the typelib instead.
@@ -68,7 +70,7 @@ Source of truth: the typelib at `C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS PDM
 | Interface | Member | Signature / notes |
 |---|---|---|
 | `IEdmFile7` | `GetComputedBOM` | `(Object layout, Int32 version, String config, Int32 flags)` returns `IEdmBomView`. It is not on `IEdmFile5`. |
-| `IEdmBomView3` | `SaveToCSV` | `(String path, Boolean bCreateLevelColumn)`. Writes UTF-16 LE with BOM and no CRLF. The root row is included when the BOM was computed with flag `3`. |
+| `IEdmBomView3` | `SaveToCSV` | `(String path, Boolean bCreateLevelColumn)`. The reference drifter's live export was UTF-16 LE with BOM and CRLF. The root row is included when the BOM was computed with flag `3`. |
 | `IEdmBomView` | `GetRows` | `(out Object[])` returns the rows. With flag `3`, row 0 is the root. |
 | `IEdmBomCell` | `GetVar` | `(lVarID, EdmBomColumnType, out value, out computed, out config, out readOnly)` |
 | `IEdmBomCell` | `GetTreeLevel` | Returns `Int32`. |
@@ -85,7 +87,7 @@ Match the 18-column reference `partlink cad sandbox\kitified-generated_*\7397 03
 
 - Header: `Level,File Name,Part Number,Configuration,Description,Qty,State,Revision,Version,Date Modified,ID,G.P.N,NOTE,OEM,OLD PartNo,Found In,Material,Weight`
 - Root row first, with `Level` `1` and the assembly's own metadata. With flag `3`, the native export supplies it, including Description (variable 57) and Date Modified (`EdmBomCol_Date`). Keep the native values.
-- Child levels are dotted under the root. The native export numbers direct children `1, 2, 3`, so prefix every child level with `1.` to get `1.1` (direct child) and `1.1.1` (grandchild).
+- Child levels are dotted under the root. In the 2026-12-02 live export with flag `3`, native levels already started at `1.1`; do not prefix them a second time.
 - Encoding is UTF-8 with BOM and CRLF line endings, with comma delimiters. Quote only fields containing `,`, `"`, CR, or LF, and double inner quotes.
 - Child `File Name` values from the native export carry leading indentation. Keep it to match the reference.
 
@@ -93,6 +95,7 @@ Match the 18-column reference `partlink cad sandbox\kitified-generated_*\7397 03
 
 - Earlier, the root row's Description and Date Modified were blank because the BOM was computed with flag `1`. Flag `3` fills both. Root Date Modified matched the root working copy's local timestamp, and a child copy's timestamp matched its BOM date, so PDM stamps local files with the version date.
 - Native export dates are `dd/MM/yyyy`. The reference's date convention was not confirmed for these vault dates, so check before relying on date order.
+- The 2026-12-02 live PDM layout for `7397 0500 28` had 17 columns and omitted `G.P.N`; add it empty in the 18-column output rather than shifting later fields.
 
 ## Validation
 
