@@ -13,15 +13,15 @@ Working source: [Skycode - kitify.bas](<../vba scripts/Skycode - kitify.bas>)
    directly in `11-ROCK DRILL CADS`, then use that product's sibling `12-KITS`
    folder. The canonical vault drifter is not opened, saved, or checked out.
    Read every SLDASM kit in that folder read-only, including its referenced
-   files, and use each PDM assembly's part-occurrence multiset as the membership
-   source. A kit already cached at its latest PDM version is read in place;
+   files. Each kit's computed PDM BOM is the canonical part list; the kit
+   assembly supplies the positions (see PDM source of truth). A kit already
+   cached at its latest PDM version is read in place;
    it is not recopied while the source session has those files open. Match active source envelope NOTE values to PDM kits; do not use
    another drifter's model, reference tree or saved rules.
 4. Reuse **one working assembly document** to build one generated branch for
-   each PDM kit and the remaining non-kit production structures. A source
-   occurrence may be reused in multiple kit branches when PDM lists it in
-   multiple kits. Preserve its source configuration and transform in each
-   membership branch.
+   each PDM kit and the remaining non-kit production structures. Kit branches
+   contain exactly the PDM BOM lines, placed at their PDM kit assembly
+   transforms; every active source part stays in the production structures.
 5. Close and reopen the construction snapshot. Verify each generated kit
    branch's part multiset against its PDM assembly, including shared members,
    transforms, fixed placement, metadata and appearance.
@@ -52,7 +52,9 @@ initial/final dirty flags. Existing user edits are not discarded.
 
 Import the BAS into a standard VBA module in a SOLIDWORKS macro or Access.
 Enable the installed **SOLIDWORKS type library** reference:
-`C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\sldworks.tlb`.
+`C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\sldworks.tlb`, and the
+**PDMWorks Enterprise Type Library** (`EdmLib`) used to read computed PDM BOMs;
+late binding of the PDM BOM view fails in 64-bit VBA.
 No separate constants-library reference is required.
 
 The macro first attaches using `SldWorks.Application`. If that registration
@@ -385,12 +387,64 @@ configuration named `<PartNo> <Description>` from the PDM kit assembly's
 properties. Duplicate or reserved configuration names fail rather than being
 renamed silently.
 
-The PDM assembly's active leaf part-occurrence multiset defines kit contents.
+Each kit's computed PDM BOM is the canonical part list, and the generated kit
+must match it 1:1: same part lines, same rolled-up quantities, no extra parts.
+The BOM is read with the proven path from
+[export kitified drifter csv](<../vba scripts/Skycode - export kitified drifter csv.bas>)
+(early-bound `EdmLib`: `IEdmFile7.GetComputedBOM` → `IEdmBomView3.SaveToCSV` →
+`ParseBomCsv`), on the kit's active configuration with flag `2` (latest, as the
+PDM BOM tab shows). Kitify opens the latest kit versions; the As-built flag `3`
+lists references the latest kit assemblies no longer contain. Subassembly rows
+multiply their children's quantities; only `.sldprt` rows become kit lines.
+
+A BOM line is identified by **file name + referenced configuration**
+(`KitBomKey`). For numeric files (`522 057 60.SLDPRT|Default`) that is the file;
+for non-numeric configured files (`VORING000`, `VSCS0000`, `VPLGBSPP`, ...) the
+configuration name is the configuration PartNo, so different O-rings or
+fasteners never merge. A different PDM Part Number on a non-numeric line is
+logged as `PDM BOM WARNING` (e.g. `VSCS0000 @ 7372 3005 02`). Filename-only or
+`PartKey` matching must not be used: it made every `VORING000` one identity and
+put another kit's O-rings (`7372 2903 01`) into kit `7372 2905 02`.
+
+Positions come from the PDM kit assembly. Its active leaf parts are matched to
+BOM lines in tree order; remaining BOM quantity is then filled from unsuppressed
+envelope occurrences (or parts inside envelopes) that have a transform, because
+kit assemblies carry some BOM parts only as envelopes. Kit-assembly parts not in
+the BOM, or beyond its quantity, are discarded and logged
+(`PDM kit assembly occurrence discarded`). A BOM line the kit assembly cannot
+place fails the run (error 2463); it is never supplied from the source drifter.
 Repeated parts preserve quantity. A part can appear in more than one kit; it is
 rebuilt in each corresponding generated branch, and each root configuration
 activates only its matching branch. A complete-kit configuration is generated
 only when PDM contains that assembly. The macro never infers a union kit,
 collection, subset hierarchy, or additional configuration.
+
+Source shadowing: SOLIDWORKS holds one open document per file name, so when a
+PDM kit references the drifter or its subassemblies (`BG 006 018 31`,
+`BG 006 431 53`, `550 228 74`, ...), those references resolve to the
+already-open pack-and-go source copies, not the vault files the PDM BOM
+describes. The macro logs every kit reference outside the vault root
+(`PDM kit reference resolved to an already-open non-vault document`) and names
+the first one in the error 2463 message. Observed 2026-12 when a kitified
+sandbox drifter was open: its `PLUG BSPP RND HEAD|3-8" BSPP` shadowed the vault
+`VPLGBSPP|865 683 09`, `|881 139 09`, `|881 140 79`. Fix: refresh the source
+from the latest PDM version (pack and go again) and restart SOLIDWORKS.
+
+Stale PDM references: the PDM BOM uses the configuration that was recorded when
+the referencing file was checked in. `BG 006 018 31` v4 references
+`SPRING PIN METRIC` v3, so RD106 kits `7372 2927 01/02` and `7372 2928 01/02`
+list `SPRING PIN METRIC|882 322 79` x2. Later versions of the part renamed that
+configuration to `6 x 60lg` (PartNo `3179 7104 17`), which is the configuration
+SOLIDWORKS places. Neither the configuration nor the part number matches, so
+Kitify correctly stops with error 2463. Fix it in PDM: check out
+`BG 006 018 31`, open it with latest references, save it, and check it in. The
+read-only verification of 2026-12 (no documents open) passed the other 12 RD106
+kits, including `7372 2905 02` with no `7372 2903 01` parts.
+
+Non-numeric files are matched by file and configuration name, not by the PDM
+Part Number column. The two agree for configured fasteners, except where PDM
+holds a file-level value (for example `VSCS0000|7372 3005 02` has PDM Part
+Number `VSCS0000`), so the configuration name is the reliable key.
 
 Active envelope NOTE values are used to match the source envelope to a PDM kit.
 A missing or ambiguous envelope match fails explicitly. The PDM kit's own
@@ -399,26 +453,23 @@ a missing property. PDM kits without a matched envelope still get their
 canonical configurations and use their own PDM properties.
 
 Suppressed components and envelopes, including all their accessible descendants,
-are mapped but excluded from the generated kit tree. They remain intact in the
-cloned production tree. Hidden active non-envelope parts are included in kits.
-Suppressed assemblies may expose no children through `GetChildren`; this is an
-active-configuration snapshot, not an inventory of every suppressed configuration.
-Unresolved, unsaved/virtual or missing active components fail explicitly.
+are mapped but excluded from the source's generated structures. They remain
+intact in the cloned production tree. Hidden active non-envelope parts are
+retained. Suppressed assemblies may expose no children through `GetChildren`;
+this is an active-configuration snapshot, not an inventory of every suppressed
+configuration. Unresolved, unsaved/virtual or missing active components fail
+explicitly.
 
 ### Production preservation and unmatched parts
 
 - Suppressed components and envelopes, including accessible descendants, are
-  mapped but excluded from generated kit membership; they remain intact in
-  `Default`. Hidden active non-envelope parts are included when the PDM kit
-  assembly requires them.
-- Active source parts that occur in no PDM kit are retained in independently
-  rebuilt production structures, following their source ancestry.
-- If a PDM kit requires more occurrences of a part than the active source tree
-  provides, the missing occurrences are placed from that PDM kit assembly and
-  logged as `KIT_SUPPLIED`. A kit file that is not already loaded is opened
-  read-only and hidden, then inserted. It is not saved or checked out. Generation
-  still fails if the PDM kit snapshot itself cannot supply the required identity.
-  It does not silently drop parts.
+  mapped but excluded from generated structures; they remain intact in
+  `Default`.
+- Every active source part is retained in independently rebuilt production
+  structures, following its source ancestry. Kits are built from their PDM BOMs
+  and kit assemblies, not by moving source occurrences into kits.
+- PDM kit files that are not already loaded are opened read-only and hidden.
+  They are not saved or checked out.
 
 Generated kit and structure filenames are run-local. Existing production
 custom properties are preserved on rebuilt non-kit assemblies; matched kits
@@ -428,9 +479,10 @@ generated status.
 
 ### Positions and assembly independence
 
-All generated assemblies use the source drifter's coordinate frame. Source
-occurrence `Transform2` arrays place the parts; generated child assemblies use
-identity transforms. Do **not** multiply `Transform2` by ancestor transforms
+Generated production structures use the source drifter's coordinate frame;
+generated kit members use the PDM kit assembly's `Transform2` (the kit root
+frame). Source and kit occurrence `Transform2` arrays place the parts; generated
+child assemblies use identity transforms. Do **not** multiply `Transform2` by ancestor transforms
 again: traversal is through the root assembly's component context.
 
 The first inserted component is unfixed before applying its transform. Reselect
@@ -461,9 +513,9 @@ Transform values use the VBA host's locale and semicolon separators.
 |---|---|
 | `source-tree.csv` | Full exposed production occurrence tree, before planning |
 | `source-kit-locations.csv` | Category counts by full immediate-parent occurrence |
-| `membership.csv` | Source occurrence destination and all PDM kit configurations containing it |
+| `membership.csv` | Source leaf destinations, kit members (destination = kit group) and discarded kit-assembly occurrences (`DISCARDED`) |
 | `groups.csv` | Generated PDM kit/structure branches, configuration names and counts |
-| `pdm-kit-comparison.csv` | PDM part-identity quantities compared with generated source assignments |
+| `pdm-kit-comparison.csv` | One `PDM_BOM_LINE` row per kit BOM line (PDM quantity vs generated members, PASS/FAIL) plus one `DISCARDED` row per discarded kit-assembly occurrence |
 | `generated-tree.csv` | Reopened generated occurrence tree |
 | `snapshot-generated-tree.csv`, `snapshot-validation.csv`, `snapshot-metadata.csv` | Construction-snapshot verification before combining; separate names preserve the no-overwrite report policy |
 | `production-tree.csv` | Reopened `Default` tree, including suppressed generated branches |

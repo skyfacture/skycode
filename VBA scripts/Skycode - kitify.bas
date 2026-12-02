@@ -6,7 +6,10 @@ Option Explicit
 '   - Run SkycodeKitify with the saved production drifter active in SOLIDWORKS.
 '   - One root configuration is generated for every kit SLDASM in the source product's PDM 12-KITS folder.
 '   - A sandbox source is matched read-only to the same filename in a vault 11-ROCK DRILL CADS folder.
-'   - That product's sibling 12-KITS folder supplies membership. The vault drifter is not opened or checked out.
+'   - That product's sibling 12-KITS folder supplies the kits. The vault drifter is not opened or checked out.
+'   - Each kit's computed PDM BOM (latest) is its canonical part list, matched by file name + referenced
+'     configuration (configuration PartNo for VORING000-style parts). Parts are placed at their PDM kit
+'     assembly positions; kit-assembly parts not in the BOM are discarded; an unplaceable BOM line fails.
 '   - Envelope NOTE values identify matching kits; the PDM kit's own PartNo/Description are authoritative.
 '   - Each kit configuration is named "<PartNo> <Description>" from the PDM kit, without
 '     configuration-specific PartNo/Description; file-level expressions resolve each kit identity.
@@ -20,7 +23,8 @@ Option Explicit
 '     (kitified-generated_20261111_110210) have no box in any configuration.
 '   - The source assembly is not saved or restructured.
 ' ============================================================
-' Requires the installed SOLIDWORKS type library; no constants-library reference.
+' Requires the installed SOLIDWORKS type library and the PDMWorks Enterprise type library (EdmLib);
+' no constants-library reference.
 
 Private Const PART_DOCUMENT As Long = 1
 Private Const ASSEMBLY_DOCUMENT As Long = 2
@@ -839,7 +843,9 @@ Private Function LoadPdmKits(ByVal source As SldWorks.ModelDoc2) As Collection
     Dim node As Object
     Dim occurrences As Collection
     Dim members As Object
-    Dim memberKey As String
+    Dim memberKey As Variant
+    Dim bomLines As Object
+    Dim discarded As Collection
     Dim position As Object
     Dim folderId As Variant
     Dim latestVersion As Variant
@@ -851,6 +857,9 @@ Private Function LoadPdmKits(ByVal source As SldWorks.ModelDoc2) As Collection
     Dim failureDescription As String
     Dim entry As Object
     Dim total As Long
+    Dim vaultRoot As String
+    Dim shadowed As Object
+    Dim shadowNote As String
     canonicalPath = ResolvePdmDrifter(source.GetPathName, vaultName)
     folderPath = FindPdmKitsFolder(canonicalPath)
     Set folder = mPdmVault.GetFolderFromPath(folderPath)
@@ -907,21 +916,81 @@ Private Function LoadPdmKits(ByVal source As SldWorks.ModelDoc2) As Collection
             End If
             Set model = OpenPdmAssembly(path)
             Set nodes = Snapshot(model)
+            ' SOLIDWORKS holds one document per file name, so kit references whose names match the open
+            ' pack-and-go source resolve to the source copies rather than the vault files PDM's BOM describes.
+            vaultRoot = CStr(mPdmVault.RootFolderPath)
+            If Right$(vaultRoot, 1) <> "\" Then vaultRoot = vaultRoot & "\"
+            Set shadowed = Dictionary()
+            For Each node In nodes
+                If Len(CStr(node("path"))) > 0 And InStr(1, CStr(node("path")), vaultRoot, vbTextCompare) <> 1 Then
+                    If shadowed.Exists(CStr(node("path"))) = False Then shadowed.Add CStr(node("path")), node("instance")
+                End If
+            Next node
+            For Each memberKey In shadowed.Keys
+                LogLine "PDM kit reference resolved to an already-open non-vault document: " & fileName & _
+                    "; occurrence=" & shadowed(memberKey) & "; path=" & memberKey
+            Next memberKey
+            Set bomLines = ReadPdmKitBom(file, fileName, model.ConfigurationManager.ActiveConfiguration.Name)
             Set members = Dictionary()
             Set occurrences = New Collection
+            Set discarded = New Collection
+            For Each memberKey In bomLines.Keys
+                members.Add CStr(memberKey), 0&
+            Next memberKey
             total = 0
             For Each node In nodes
                 If IsLeaf(node) Then
-                    memberKey = OccurrenceKey(node)
-                    If Len(memberKey) = 0 Then Err.Raise vbObjectError + 2463, , _
-                        "PDM kit part has no usable identity: " & node("instance")
-                    If members.Exists(memberKey) = False Then members.Add memberKey, 0&
-                    members(memberKey) = CLng(members(memberKey)) + 1
-                    node("used") = False
-                    occurrences.Add node
-                    total = total + 1
+                    memberKey = KitBomKey(CStr(node("path")), CStr(node("config")))
+                    If bomLines.Exists(CStr(memberKey)) Then
+                        If CLng(members(CStr(memberKey))) < CLng(bomLines(CStr(memberKey))("quantity")) Then
+                            occurrences.Add KitBomMember(node, "PDM BOM line placed from the PDM kit assembly")
+                            members(CStr(memberKey)) = CLng(members(CStr(memberKey))) + 1
+                            total = total + 1
+                        Else
+                            node("reason") = "Exceeds the PDM BOM quantity; discarded"
+                            discarded.Add node
+                        End If
+                    Else
+                        node("reason") = "Not in the PDM BOM; discarded"
+                        discarded.Add node
+                    End If
                 End If
             Next node
+            ' PDM BOMs also list parts the kit assembly carries only as envelopes (or inside envelopes);
+            ' they still have kit positions, so fill remaining PDM BOM quantities from them.
+            For Each node In nodes
+                If IsLeaf(node) = False And node("assembly") = False And node("suppressedChain") = False And _
+                    node("placed") And mFS.FileExists(CStr(node("path"))) Then
+                    memberKey = KitBomKey(CStr(node("path")), CStr(node("config")))
+                    If bomLines.Exists(CStr(memberKey)) Then
+                        If CLng(members(CStr(memberKey))) < CLng(bomLines(CStr(memberKey))("quantity")) Then
+                            occurrences.Add KitBomMember(node, _
+                                "PDM BOM line placed from an envelope occurrence in the PDM kit assembly")
+                            members(CStr(memberKey)) = CLng(members(CStr(memberKey))) + 1
+                            total = total + 1
+                            LogLine "PDM BOM line placed from kit assembly envelope: " & fileName & _
+                                "; occurrence=" & node("instance") & "; configuration=" & node("config")
+                        End If
+                    End If
+                End If
+            Next node
+            For Each node In discarded
+                LogLine "PDM kit assembly occurrence discarded: " & fileName & "; occurrence=" & node("instance") & _
+                    "; configuration=" & node("config") & "; reason=" & node("reason")
+            Next node
+            shadowNote = ""
+            If shadowed.Count > 0 Then shadowNote = "; " & CStr(shadowed.Count) & _
+                " kit references resolved to already-open source copies outside the vault (first: " & _
+                shadowed.Keys()(0) & "). The pack-and-go source differs from the latest vault version; " & _
+                "refresh it from PDM and restart SOLIDWORKS."
+            For Each memberKey In bomLines.Keys
+                If CLng(members(CStr(memberKey))) <> CLng(bomLines(CStr(memberKey))("quantity")) Then _
+                    Err.Raise vbObjectError + 2463, , _
+                    "PDM kit assembly cannot reproduce its PDM BOM: " & fileName & "; line=" & _
+                    bomLines(CStr(memberKey))("label") & " (" & CStr(memberKey) & "); PDM BOM=" & _
+                    CStr(bomLines(CStr(memberKey))("quantity")) & "; kit assembly=" & _
+                    CStr(members(CStr(memberKey))) & shadowNote
+            Next memberKey
             Set kit = Dictionary()
             kit.Add "name", fileName
             kit.Add "path", path
@@ -938,8 +1007,11 @@ Private Function LoadPdmKits(ByVal source As SldWorks.ModelDoc2) As Collection
             kit.Add "memberCount", total
             Set kit("members") = members
             Set kit("occurrences") = occurrences
+            Set kit("bomLines") = bomLines
+            Set kit("discarded") = discarded
             kits.Add kit
-            LogLine "Read-only PDM kit: " & fileName & "; part occurrences=" & total
+            LogLine "Read-only PDM kit: " & fileName & "; PDM BOM part occurrences=" & total & _
+                "; PDM BOM lines=" & bomLines.Count & "; discarded kit assembly occurrences=" & discarded.Count
             LogDirtyDocuments "before closing PDM kit " & fileName
             mApp.CloseDoc model.GetTitle
             Set model = Nothing
@@ -968,12 +1040,189 @@ Private Function PartKey(ByVal value As String) As String
     PartKey = PartKey & match.SubMatches(2) & match.SubMatches(3) & match.SubMatches(4)
 End Function
 
-Private Function OccurrenceKey(ByVal node As Object) As String
-    If Len(CStr(node("partKey"))) > 0 Then
-        OccurrenceKey = "PN:" & CStr(node("partKey"))
-    Else
-        OccurrenceKey = "ID:" & CStr(node("identity"))
+' Kit membership is exact per PDM BOM line: file name plus referenced configuration. For non-numeric
+' files (VORING000 etc.) the configuration carries the configuration PartNo, so different O-rings never merge.
+Private Function KitBomKey(ByVal path As String, ByVal configuration As String) As String
+    KitBomKey = UCase$(mFS.GetFileName(path)) & "|" & UCase$(Trim$(configuration))
+End Function
+
+' Reads the computed PDM BOM the same way as Skycode - export kitified drifter csv.bas (AppendPdmBom).
+' Late-bound IEdmBomView calls fail with "Library not registered" in 64-bit VBA; EdmLib types are required.
+Private Function ReadPdmKitBom(ByVal file As Object, ByVal expectedName As String, _
+    ByVal configuration As String) As Object
+    Dim file7 As EdmLib.IEdmFile7
+    Dim bom As EdmLib.IEdmBomView3
+    Dim stream As Object
+    Dim rows As Collection
+    Dim header As Collection
+    Dim row As Collection
+    Dim indices As Object
+    Dim multipliers As Object
+    Dim lines As Object
+    Dim line As Object
+    Dim column As Variant
+    Dim depthKey As Variant
+    Dim rawPath As String
+    Dim level As String
+    Dim name As String
+    Dim extension As String
+    Dim partNumber As String
+    Dim lineConfiguration As String
+    Dim key As String
+    Dim field As String
+    Dim quantity As Double
+    Dim depth As Long
+    Dim nextDepth As Long
+    Dim index As Long
+    Dim r As Long
+    Set file7 = file
+    ' Flag 2 (latest, as the PDM BOM tab shows) rather than the export macro's As-built 3: kitify opens
+    ' the latest kit versions, and As-built lists references the latest kit assemblies no longer contain.
+    Set bom = file7.GetComputedBOM(1, 0, configuration, 2)
+    If bom Is Nothing Then Err.Raise vbObjectError + 2463, , _
+        "PDM returned no computed BOM for " & expectedName & "; configuration=" & configuration
+    rawPath = mFS.BuildPath(mFS.GetSpecialFolder(2), mFS.GetTempName & ".csv")
+    bom.SaveToCSV rawPath, True
+    Set stream = CreateObject("ADODB.Stream")
+    stream.Type = 2
+    stream.Charset = "unicode"
+    stream.Open
+    stream.LoadFromFile rawPath
+    Set rows = ParseBomCsv(stream.ReadText)
+    stream.Close
+    mFS.DeleteFile rawPath, True
+    If rows.Count < 2 Then Err.Raise vbObjectError + 2463, , "PDM BOM contains no root row: " & expectedName
+
+    Set header = rows(1)
+    Set indices = Dictionary()
+    For index = 1 To header.Count
+        field = CStr(header(index))
+        If indices.Exists(field) Then Err.Raise vbObjectError + 2463, , "Duplicate PDM BOM column: " & field
+        indices.Add field, index
+    Next index
+    For Each column In Array("Level", "File Name", "Part Number", "Configuration", "Qty")
+        If indices.Exists(CStr(column)) = False Then Err.Raise vbObjectError + 2463, , _
+            "Missing PDM BOM column " & CStr(column) & " in " & expectedName
+    Next column
+
+    Set lines = Dictionary()
+    Set multipliers = Dictionary()
+    For r = 2 To rows.Count
+        Set row = rows(r)
+        If row.Count <> header.Count Then Err.Raise vbObjectError + 2463, , _
+            "Invalid field count in the PDM BOM of " & expectedName & " at CSV row " & CStr(r)
+        level = Trim$(CStr(row(indices("Level"))))
+        name = Trim$(CStr(row(indices("File Name"))))
+        depth = UBound(Split(level, ".")) + 1
+        If r = 2 Then
+            If level <> "1" Or StrComp(name, expectedName, vbTextCompare) <> 0 Then _
+                Err.Raise vbObjectError + 2463, , "PDM BOM root does not match " & expectedName
+            multipliers.Add 1&, 1#
+        Else
+            If Left$(level, 2) <> "1." Or multipliers.Exists(depth - 1) = False Then Err.Raise vbObjectError + 2463, , _
+                "Invalid PDM BOM level in " & expectedName & " at CSV row " & CStr(r) & ": " & level
+            field = Trim$(CStr(row(indices("Qty"))))
+            If IsNumeric(field) = False Then Err.Raise vbObjectError + 2463, , _
+                "Invalid PDM BOM quantity in " & expectedName & " at CSV row " & CStr(r) & ": " & field
+            quantity = CDbl(field)
+            If quantity <= 0 Or quantity <> Int(quantity) Then Err.Raise vbObjectError + 2463, , _
+                "Invalid PDM BOM quantity in " & expectedName & " at CSV row " & CStr(r) & ": " & field
+            quantity = quantity * CDbl(multipliers(depth - 1))
+            For Each depthKey In multipliers.Keys
+                If CLng(depthKey) >= depth Then multipliers.Remove depthKey
+            Next depthKey
+            multipliers.Add depth, quantity
+            lineConfiguration = Trim$(CStr(row(indices("Configuration"))))
+            partNumber = Trim$(CStr(row(indices("Part Number"))))
+            extension = LCase$(mFS.GetExtensionName(name))
+            If extension = "sldasm" Then
+                nextDepth = 0
+                If r < rows.Count Then nextDepth = UBound(Split(Trim$(CStr(rows(r + 1)(indices("Level")))), ".")) + 1
+                If nextDepth <= depth Then Err.Raise vbObjectError + 2463, , _
+                    "PDM BOM assembly line has no child parts in " & expectedName & ": " & name & " @ " & lineConfiguration
+            ElseIf extension = "sldprt" Then
+                key = KitBomKey(name, lineConfiguration)
+                If lines.Exists(key) = False Then
+                    Set line = Dictionary()
+                    line.Add "file", name
+                    line.Add "configuration", lineConfiguration
+                    line.Add "partNumber", partNumber
+                    If Len(PartKey(mFS.GetBaseName(name))) > 0 Then
+                        line.Add "label", UCase$(mFS.GetBaseName(name))
+                    Else
+                        line.Add "label", partNumber
+                        If StrComp(partNumber, lineConfiguration, vbTextCompare) <> 0 Then _
+                            LogLine "PDM BOM WARNING " & expectedName & ": non-numeric file " & name & _
+                                " configuration " & lineConfiguration & " has PDM Part Number " & partNumber & _
+                                "; matched by file and configuration."
+                    End If
+                    line.Add "quantity", 0&
+                    lines.Add key, line
+                ElseIf StrComp(CStr(lines(key)("partNumber")), partNumber, vbTextCompare) <> 0 Then
+                    Err.Raise vbObjectError + 2463, , "PDM BOM line has conflicting part numbers in " & expectedName & _
+                        ": " & name & " @ " & lineConfiguration
+                End If
+                lines(key)("quantity") = CLng(lines(key)("quantity")) + CLng(quantity)
+            Else
+                Err.Raise vbObjectError + 2463, , "Unsupported PDM BOM line in " & expectedName & ": " & name
+            End If
+        End If
+    Next r
+    If lines.Count = 0 Then Err.Raise vbObjectError + 2463, , "PDM BOM lists no parts: " & expectedName
+    Set ReadPdmKitBom = lines
+End Function
+
+' Copied from Skycode - export kitified drifter csv.bas.
+Private Function ParseBomCsv(ByVal text As String) As Collection
+    Dim rows As New Collection
+    Dim row As New Collection
+    Dim value As String
+    Dim ch As String
+    Dim quoted As Boolean
+    Dim closedQuote As Boolean
+    Dim i As Long
+    i = 1
+    Do While i <= Len(text)
+        ch = Mid$(text, i, 1)
+        If quoted Then
+            If ch = """" Then
+                If i < Len(text) And Mid$(text, i + 1, 1) = """" Then
+                    value = value & """"
+                    i = i + 1
+                Else
+                    quoted = False
+                    closedQuote = True
+                End If
+            Else
+                value = value & ch
+            End If
+        ElseIf ch = "," Then
+            row.Add value
+            value = ""
+            closedQuote = False
+        ElseIf ch = vbCr Or ch = vbLf Then
+            row.Add value
+            rows.Add row
+            Set row = New Collection
+            value = ""
+            closedQuote = False
+            If ch = vbCr And i < Len(text) Then
+                If Mid$(text, i + 1, 1) = vbLf Then i = i + 1
+            End If
+        ElseIf ch = """" And Len(value) = 0 And Not closedQuote Then
+            quoted = True
+        Else
+            If closedQuote Or ch = """" Then Err.Raise vbObjectError + 2603, , "Invalid quoted field in PDM CSV."
+            value = value & ch
+        End If
+        i = i + 1
+    Loop
+    If quoted Then Err.Raise vbObjectError + 2603, , "Unterminated quoted field in PDM CSV."
+    If row.Count > 0 Or Len(value) > 0 Or closedQuote Then
+        row.Add value
+        rows.Add row
     End If
+    Set ParseBomCsv = rows
 End Function
 
 Private Function NormalizeLabel(ByVal value As String) As String
@@ -1114,6 +1363,8 @@ Private Sub WalkChildren(ByVal parent As SldWorks.Component2, ByVal parentId As 
         n.Add "suppressed", CBool(component.IsSuppressed <> False)
         n.Add "envelope", CBool(component.IsEnvelope <> False)
         n.Add "excluded", CBool(excluded Or n("suppressed") Or n("envelope"))
+        n.Add "suppressedChain", n("suppressed")
+        If parentId > 0 Then n("suppressedChain") = CBool(n("suppressed") Or nodes(parentId)("suppressedChain"))
         n.Add "assembly", CBool(LCase$(mFS.GetExtensionName(n("path"))) = "sldasm")
         n.Add "note", ""
         n.Add "category", ""
@@ -1140,8 +1391,10 @@ Private Sub WalkChildren(ByVal parent As SldWorks.Component2, ByVal parentId As 
             If n("excluded") = False Then Err.Raise vbObjectError + 2412, , _
                 "No installed transform: " & component.Name2
             n.Add "matrix", IdentityMatrix()
+            n.Add "placed", False
         Else
             n.Add "matrix", transform.ArrayData
+            n.Add "placed", True
         End If
         nodes.Add n
         WalkChildren component, id, CBool(n("excluded")), nodes
@@ -1636,7 +1889,11 @@ Private Sub DiscoverPdmKits()
         AddGroup key, "ROOT", "KIT", Category(CStr(kit("note"))), CStr(kit("note"))
         Set group = mGroups(key)
         Set group("requirements") = CopyDictionary(kit("members"))
-        Set group("kitOccurrences") = kit("occurrences")
+        For Each n In kit("occurrences")
+            group("members").Add n
+        Next n
+        Set group("bomLines") = kit("bomLines")
+        Set group("discarded") = kit("discarded")
         group("pdmPath") = kit("path")
         group("pdmIdentity") = kit("identity")
         group("totalCount") = kit("memberCount")
@@ -1660,30 +1917,16 @@ Private Sub DiscoverPdmKits()
     Next n
 End Sub
 
-Private Function SupplyMissingKitMembers(ByVal group As Object, ByVal memberKey As String, ByVal needed As Long) As Long
-    Dim kitNode As Object
-    Dim suppliedNode As Object
-    Dim supplied As Long
-    If needed <= 0 Then Exit Function
-    If group.Exists("kitOccurrences") = False Then Exit Function
-    For Each kitNode In group("kitOccurrences")
-        If supplied >= needed Then Exit For
-        If kitNode("used") = False And OccurrenceKey(kitNode) = memberKey Then
-            Set suppliedNode = CopyNode(kitNode)
-            suppliedNode("id") = mNextSuppliedId
-            mNextSuppliedId = mNextSuppliedId - 1
-            suppliedNode("kitSupplied") = True
-            suppliedNode("used") = True
-            suppliedNode("reason") = "PDM kit occurrence is not in the active source; placed from the PDM kit"
-            suppliedNode("instance") = "PDM:" & CStr(kitNode("instance"))
-            group("members").Add suppliedNode
-            kitNode("used") = True
-            supplied = supplied + 1
-            LogLine "PDM kit supplies occurrence absent from the active source: " & group("pdmIdentity") & _
-                "; part=" & memberKey & "; occurrence=" & kitNode("instance")
-        End If
-    Next kitNode
-    SupplyMissingKitMembers = supplied
+Private Function KitBomMember(ByVal node As Object, ByVal reason As String) As Object
+    Dim member As Object
+    Set member = CopyNode(node)
+    member("id") = mNextSuppliedId
+    mNextSuppliedId = mNextSuppliedId - 1
+    member("instance") = "PDM:" & CStr(node("instance"))
+    member("envelope") = False
+    member("excluded") = False
+    member("reason") = reason
+    Set KitBomMember = member
 End Function
 
 Private Function CopyNode(ByVal source As Object) As Object
@@ -1711,32 +1954,27 @@ Private Sub AssignDestinations()
     Exit Sub
 End Sub
 
+' Kit members are the PDM kit assembly occurrences selected by the kit's PDM BOM (LoadPdmKits).
+' Source occurrences are never moved into kits; they all stay in the production structure.
 Private Sub AssignPdmDestinations()
     Dim s As Object
     Dim group As Object
     Dim key As Variant
     Dim memberKey As Variant
     Dim destination As String
-    Dim required As Long
-    Dim assigned As Long
+    Dim found As Long
     For Each key In mGroups.Keys
         Set group = mGroups(key)
         If group("kind") = "KIT" Then
             For Each memberKey In group("requirements").Keys
-                required = CLng(group("requirements")(CStr(memberKey)))
-                assigned = 0
-                For Each s In mSource
-                    If IsLeaf(s) And OccurrenceKey(s) = CStr(memberKey) And assigned < required Then
-                        group("members").Add s
-                        s("inKit") = True
-                        If Len(CStr(s("destination"))) = 0 Then s("destination") = CStr(key)
-                        assigned = assigned + 1
-                    End If
+                found = 0
+                For Each s In group("members")
+                    If KitBomKey(CStr(s("path")), CStr(s("config"))) = CStr(memberKey) Then found = found + 1
                 Next s
-                If assigned <> required Then assigned = assigned + SupplyMissingKitMembers(group, CStr(memberKey), required - assigned)
-                If assigned <> required Then Err.Raise vbObjectError + 2466, , _
-                    "PDM kit cannot be reproduced from the active source or the PDM kit: " & group("pdmIdentity") & _
-                    "; part=" & memberKey & "; required=" & required & "; available=" & assigned
+                If found <> CLng(group("requirements")(CStr(memberKey))) Then Err.Raise vbObjectError + 2466, , _
+                    "PDM kit membership differs from its PDM BOM: " & group("pdmIdentity") & _
+                    "; part=" & memberKey & "; PDM BOM=" & CStr(group("requirements")(CStr(memberKey))) & _
+                    "; members=" & found
             Next memberKey
             group("count") = group("members").Count
             group("parent") = "ROOT"
@@ -1744,17 +1982,15 @@ Private Sub AssignPdmDestinations()
         End If
     Next key
     For Each s In mSource
-        If IsLeaf(s) And s("inKit") = False Then
+        If IsLeaf(s) Then
             destination = SourceDestination(CLng(s("parent")))
             s("destination") = destination
-            s("reason") = "Not required by a PDM kit; retained in the production structure"
+            s("reason") = "Retained in the production structure; kits are built from their PDM BOMs"
             Do While Len(destination) > 0
                 Set group = mGroups(destination)
                 group("count") = CLng(group("count")) + 1
                 destination = CStr(group("parent"))
             Loop
-        ElseIf IsLeaf(s) Then
-            s("reason") = "Included in each matching PDM kit configuration"
         End If
     Next s
 End Sub
@@ -2422,7 +2658,7 @@ Private Sub ValidateKitConfigurationContents(ByVal groupKey As String, ByVal con
     Set counts = Dictionary()
     For Each n In actual
         If IsLeaf(n) And n("excluded") = False Then
-            key = OccurrenceKey(n)
+            key = KitBomKey(CStr(n("path")), CStr(n("config")))
             If counts.Exists(CStr(key)) = False Then counts.Add CStr(key), 0&
             counts(CStr(key)) = CLng(counts(CStr(key))) + 1
         End If
@@ -2432,8 +2668,8 @@ Private Sub ValidateKitConfigurationContents(ByVal groupKey As String, ByVal con
         found = 0
         If counts.Exists(CStr(key)) Then found = CLng(counts(CStr(key)))
         If found <> expected Then Err.Raise vbObjectError + 2453, , _
-            "Root configuration differs from PDM kit membership: " & config & "; part=" & key & _
-            "; PDM=" & expected & "; generated=" & found
+            "Root configuration differs from the PDM kit BOM: " & config & "; part=" & key & _
+            "; PDM BOM=" & expected & "; generated=" & found
         WriteCsvLine report, Csv(config) & ",PDM_MEMBER," & Csv(CStr(key)) & "," & CStr(found) & ",PASS"
         counts.Remove CStr(key)
     Next key
@@ -2766,7 +3002,7 @@ NextGeneratedOccurrence:
             For Each member In group("members")
                 If group("validatedMembers").Exists(CStr(member("id"))) = False Then Err.Raise _
                     vbObjectError + 2432, , "Missing PDM kit occurrence: " & group("pdmIdentity") & _
-                    "; source occurrence=" & member("instance")
+                    "; kit occurrence=" & member("instance")
             Next member
         End If
     Next key
@@ -2855,29 +3091,33 @@ Private Sub WritePlan()
     Dim memberKey As Variant
     Dim membersByKey As Object
     Dim member As Object
+    Dim line As Object
     Dim key As Variant
-    Dim status As String
+    Dim found As Long
+    Dim bomQuantity As String
     Set report = NewCsvReport()
-    WriteCsvLine report, "SourceId,SourceOccurrence,File,Configuration,NOTE,Destination,MembershipConfigurations,Reason"
+    WriteCsvLine report, "Id,Occurrence,File,Configuration,NOTE,Destination,KitConfiguration,Reason"
     Set comparison = NewCsvReport()
-    WriteCsvLine comparison, "Classification,PDMKitAssembly,Configuration,PartIdentity,PDMMemberCount,SourceAssignments,Status"
+    WriteCsvLine comparison, "Classification,PDMKitAssembly,KitConfiguration,PartIdentity,File,ReferencedConfiguration," & _
+        "PDMPartNumber,PDMBOMQuantity,GeneratedMembers,Status"
     For Each n In mSource
         If IsLeaf(n) Then
             WriteCsvLine report, n("id") & "," & Csv(n("instance")) & "," & Csv(n("path")) & "," & _
-                Csv(n("config")) & "," & Csv(n("note")) & "," & Csv(n("destination")) & "," & _
-                Csv(SourceKitMemberships(n)) & "," & Csv(n("reason"))
+                Csv(n("config")) & "," & Csv(n("note")) & "," & Csv(n("destination")) & ",," & Csv(n("reason"))
         End If
     Next n
     For Each key In mGroups.Keys
         Set group = mGroups(key)
         If group("kind") = "KIT" Then
             For Each member In group("members")
-                If member.Exists("kitSupplied") Then
-                    If CBool(member("kitSupplied")) Then _
-                        WriteCsvLine report, member("id") & "," & Csv(member("instance")) & "," & Csv(member("path")) & "," & _
-                            Csv(member("config")) & "," & Csv("") & "," & Csv(CStr(key)) & "," & _
-                            Csv(group("rootConfiguration")) & "," & Csv(member("reason"))
-                End If
+                WriteCsvLine report, member("id") & "," & Csv(member("instance")) & "," & Csv(member("path")) & "," & _
+                    Csv(member("config")) & ",," & Csv(CStr(key)) & "," & _
+                    Csv(group("rootConfiguration")) & "," & Csv(member("reason"))
+            Next member
+            For Each member In group("discarded")
+                WriteCsvLine report, "," & Csv("PDM:" & member("instance")) & "," & Csv(member("path")) & "," & _
+                    Csv(member("config")) & ",,DISCARDED," & _
+                    Csv(group("rootConfiguration")) & "," & Csv(member("reason"))
             Next member
         End If
     Next key
@@ -2887,23 +3127,29 @@ Private Sub WritePlan()
         If group("kind") = "KIT" Then
             Set membersByKey = Dictionary()
             For Each member In group("members")
-                memberKey = OccurrenceKey(member)
+                memberKey = KitBomKey(CStr(member("path")), CStr(member("config")))
                 If membersByKey.Exists(CStr(memberKey)) = False Then membersByKey.Add CStr(memberKey), 0&
                 membersByKey(CStr(memberKey)) = CLng(membersByKey(CStr(memberKey))) + 1
             Next member
-            For Each memberKey In group("requirements").Keys
-                status = "PASS"
-                For Each member In group("members")
-                    If OccurrenceKey(member) = CStr(memberKey) Then
-                        If member.Exists("kitSupplied") Then
-                            If CBool(member("kitSupplied")) Then status = "KIT_SUPPLIED"
-                        End If
-                    End If
-                Next member
-                WriteCsvLine comparison, "PDM_KIT," & Csv(group("pdmIdentity")) & "," & _
-                    Csv(group("rootConfiguration")) & "," & Csv(CStr(memberKey)) & "," & _
-                    CStr(group("requirements")(CStr(memberKey))) & "," & CStr(membersByKey(CStr(memberKey))) & "," & status
+            For Each memberKey In group("bomLines").Keys
+                Set line = group("bomLines")(CStr(memberKey))
+                found = 0
+                If membersByKey.Exists(CStr(memberKey)) Then found = CLng(membersByKey(CStr(memberKey)))
+                WriteCsvLine comparison, "PDM_BOM_LINE," & Csv(group("pdmIdentity")) & "," & _
+                    Csv(group("rootConfiguration")) & "," & Csv(line("label")) & "," & Csv(line("file")) & "," & _
+                    Csv(line("configuration")) & "," & Csv(line("partNumber")) & "," & CStr(line("quantity")) & "," & _
+                    CStr(found) & "," & IIf(found = CLng(line("quantity")), "PASS", "FAIL")
             Next memberKey
+            For Each member In group("discarded")
+                memberKey = KitBomKey(CStr(member("path")), CStr(member("config")))
+                bomQuantity = "0"
+                If group("bomLines").Exists(CStr(memberKey)) Then _
+                    bomQuantity = CStr(group("bomLines")(CStr(memberKey))("quantity"))
+                WriteCsvLine comparison, "DISCARDED," & Csv(group("pdmIdentity")) & "," & _
+                    Csv(group("rootConfiguration")) & "," & Csv("PDM:" & member("instance")) & "," & _
+                    Csv(mFS.GetFileName(CStr(member("path")))) & "," & Csv(member("config")) & ",," & _
+                    bomQuantity & ",0," & Csv(member("reason"))
+            Next member
         End If
     Next key
     SaveCsvReport comparison, "pdm-kit-comparison.csv"
@@ -2917,24 +3163,6 @@ Private Sub WritePlan()
     Next key
     SaveCsvReport report, "groups.csv"
 End Sub
-
-Private Function SourceKitMemberships(ByVal sourceNode As Object) As String
-    Dim key As Variant
-    Dim group As Object
-    Dim member As Object
-    For Each key In mGroups.Keys
-        Set group = mGroups(key)
-        If group("kind") = "KIT" Then
-            For Each member In group("members")
-                If CLng(member("id")) = CLng(sourceNode("id")) Then
-                    If Len(SourceKitMemberships) > 0 Then SourceKitMemberships = SourceKitMemberships & ";"
-                    SourceKitMemberships = SourceKitMemberships & CStr(group("rootConfiguration"))
-                    Exit For
-                End If
-            Next member
-        End If
-    Next key
-End Function
 
 Private Function NewCsvReport() As Object
     Dim report As Object

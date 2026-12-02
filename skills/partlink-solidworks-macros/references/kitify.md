@@ -5,11 +5,19 @@ Full specification: [kitify sync.md](<../../../docs/kitify sync.md>). Read it be
 
 ## Purpose
 
-Builds one verified kitified assembly from the active production SOLIDWORKS assembly. The output is one root with `Default` plus one configuration per PDM kit assembly in the sibling `12-KITS` folder. Kit membership comes from the PDM kit assemblies, not from the source file.
+Builds one verified kitified assembly from the active production SOLIDWORKS assembly. The output is one root with `Default` plus one configuration per PDM kit assembly in the sibling `12-KITS` folder. Each kit's computed PDM BOM is its canonical part list, and the generated kit matches it 1:1. Parts are placed at their positions in the PDM kit assembly. Source occurrences are never moved into kits.
+
+## Kit membership rules
+
+- The BOM is read exactly as in [export kitified drifter csv](./export-kitified-drifter-csv.md): early-bound `EdmLib` `GetComputedBOM` → `SaveToCSV` → `ParseBomCsv`. Kitify uses flag `2` (latest), not the export macro's As-built `3`, because it opens the latest kit versions.
+- Each BOM line is keyed by **file name + referenced configuration**. For non-numeric configured parts (`VORING000`, `VSCS0000`, ...), the configuration name is the configuration PartNo. Never match by filename or `PartKey` alone: that put `VORING000|7372 2903 01` from another kit into `7372 2905 02`.
+- Active kit-assembly leaves fill BOM lines in tree order. Unsuppressed envelope occurrences then fill any remaining quantity. Kit-assembly parts that are not in the BOM, or that exceed its quantity, are discarded and logged. An unplaceable BOM line fails with error 2463.
+- Source shadowing: SOLIDWORKS opens one document per file name, so kit references to the drifter or its subassemblies resolve to the open pack-and-go source copies. Kit references outside the vault root are logged, and error 2463 names the first. For example, an open kitified sandbox drifter's `PLUG BSPP RND HEAD` shadowed the vault `VPLGBSPP`. Fix: pack and go the latest PDM drifter again, then restart SOLIDWORKS.
+- Stale PDM references: `BG 006 018 31` v4 references `SPRING PIN METRIC` v3, so the PDM BOMs of RD106 kits `7372 2927 01/02` and `7372 2928 01/02` list `SPRING PIN METRIC|882 322 79`. The current part calls that configuration `6 x 60lg` (PartNo `3179 7104 17`), so error 2463 is correct. Fix it in PDM: check out `BG 006 018 31`, save it with latest references, and check it in. Non-numeric parts are matched by configuration name, not the PDM Part Number column; for example, `VSCS0000|7372 3005 02` has PDM Part Number `VSCS0000`.
 
 ## Host and entry points
 
-- Runs in SOLIDWORKS VBA, or in Access with the SOLIDWORKS type library (`sldworks.tlb`) referenced. Access hosting is supported; the macro removes the OLE message filter during the run.
+- Runs in SOLIDWORKS VBA, or in Access, with the SOLIDWORKS type library (`sldworks.tlb`) and the PDMWorks Enterprise type library (`EdmLib`) referenced. Access hosting is supported; the macro removes the OLE message filter during the run.
 - Kitify itself does not add a bounding box. The combined entry and its reference are [kitify and bounding box](./kitifyandboundingbox.md).
 - `SkycodeKitify`: runs with defaults. Writes the result to the Immediate window and to `run.txt`. It never shows a message box.
 - `KitifyDrifter(sourcePath, outputFolder, showMessage)`: all arguments are optional. An explicit `sourcePath` must already be open. An explicit `outputFolder` must not exist.
@@ -56,7 +64,7 @@ Import the single combined root into Composer using the [canonical SOLIDWORKS im
   - **Mitigation in the macro:** the hidden PowerShell helper presses **Don't Save** (`BM_CLICK` on the button window; the command-link buttons have control ID 0, so a `WM_COMMAND` by ID triggers Save all instead) on any visible `Save Modified Documents` or `SOLIDWORKS` save dialog owned by the SOLIDWORKS process, for the whole run (flag file `skycode-kitify-discard-<run>.flag`). Generated documents are saved explicitly by the macro beforehand, so this never discards them. Answers are logged as `QUEUED DONT SAVE`.
 - A source reference list previously showed `3115 2016 00 - Assemb.SLDASM` as missing. A Kitify `VERIFIED` result is not proof that every original reference exists; inspect references separately.
 - Missing `PartNo` or `Description` on the source root, or on a kit after the NOTE fallback, stops the run. Identity is never invented from a filename.
-- Suppressed components are excluded from kit membership but kept in `Default`.
+- Suppressed components are excluded from kit placement but kept in `Default`.
 - Kitify never adds a bounding box. Run `KitifyAndBoundingBox`, or add the box only after kitify returns and only while `Default` is active. `InsertEnvelope` resolves the new envelope in existing configurations, and deleting it from a kit configuration also deletes it from `Default`. Suppress the envelope and `Skycode_BoundingBox` in every non-Default configuration. `SetSuppression2(0)` success status is `2`. On the 2026-11-19 Composer import, Composer did not see the box in the kit configurations. The box stayed resolved in `Default`.
 - Boolean snapshots use `CBool(value <> False)`.
 - CSV reports are comma-delimited, CRLF, UTF-8 with BOM.
